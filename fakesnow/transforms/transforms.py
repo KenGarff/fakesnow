@@ -359,11 +359,22 @@ LEFT JOIN (
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    FROM (
+        SELECT constraint_type, u.col
+        FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
+        WHERE database_name = ${{constraint_catalog}}
+          AND schema_name = ${{constraint_schema}}
+          AND table_name = ${{constraint_table}}
+          AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+        UNION ALL
+        -- a hybrid table's unique keys are indexes, see fakesnow.hybrid
+        SELECT 'UNIQUE', UNNEST(string_split(trim(replace(replace(expressions, '''"', ''), '"''', ''), '[]'), ', '))
+        FROM duckdb_indexes()
+        WHERE database_name = ${{constraint_catalog}}
+          AND schema_name = ${{constraint_schema}}
+          AND table_name = ${{constraint_table}}
+          AND is_unique
+    )
     GROUP BY col
 ) c ON c.col = column_name
 WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}

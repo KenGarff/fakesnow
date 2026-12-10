@@ -24,7 +24,7 @@ from sqlglot.errors import ParseError
 import fakesnow.checks as checks
 import fakesnow.expr as expr
 import fakesnow.transforms as transforms
-from fakesnow import logger
+from fakesnow import hybrid, logger
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, syntax_error
 from fakesnow.params import MutableParams
@@ -108,7 +108,9 @@ _NOT_NULL_FAILED = re.compile(r"NOT NULL constraint failed: (?:.+\.)?(?P<column>
 _DUPLICATE_UNIQUE = re.compile(r'Duplicate key "(?P<columns>[^:]+):.*" violates unique constraint')
 
 
-def _constraint_error(msg: str, transformed: Expr) -> snowflake.connector.errors.DatabaseError:
+def _constraint_error(
+    msg: str, transformed: Expr, duck_conn: DuckDBPyConnection
+) -> snowflake.connector.errors.DatabaseError:
     """Raise a DuckDB constraint violation as the error Snowflake reports for it."""
     msg = msg.split("\n")[0]
     table = (t := transformed.find(exp.Table)) and t.name
@@ -126,8 +128,14 @@ def _constraint_error(msg: str, transformed: Expr) -> snowflake.connector.errors
             msg="A primary key already exists.", errno=200001, sqlstate="22000"
         )
     if m := _DUPLICATE_UNIQUE.search(msg):
-        # Snowflake only enforces unique keys on hybrid tables, where an inline UNIQUE's index is named like this
-        index = f"SYS_INDEX_{table}_UNIQUE_{'_'.join(c.strip() for c in m['columns'].split(','))}"
+        # Snowflake only enforces unique keys on hybrid tables, which fakesnow keeps as named indexes
+        columns = [c.strip() for c in m["columns"].split(",")]
+        rows = duck_conn.execute(
+            f"SELECT index_name FROM duckdb_indexes() WHERE table_name = ? AND {hybrid.INDEX_COLUMNS_SQL} = ? "
+            "AND is_unique LIMIT 1",
+            [t and hybrid.name(t.this), f"[{', '.join(columns)}]"],
+        ).fetchall()
+        index = expr.decode_ident(rows[0][0]) if rows else f"SYS_INDEX_{table}_UNIQUE_{'_'.join(columns)}"
         return snowflake.connector.errors.ProgrammingError(
             msg=f'The duplicate key value violates unique constraint "{index}".', errno=200006, sqlstate="22000"
         )
@@ -271,12 +279,21 @@ class FakeSnowflakeCursor:
 
             expression = parse_one(command)
             self.check_db_and_schema(expression)
+            expression, index_changes = hybrid.index_changes(
+                expression, self._duck_conn, self._conn.database, self._conn.schema
+            )
+            self._execute_indexes(index_changes.before, expression)
 
-            for statement in self._transform_explode(expression):
-                transformed = self._transform(statement, params)
-                # a statement split into several, eg: MERGE, keeps the placeholders in whichever
-                # part reads the source rows. duckdb rejects params for the parts without any.
-                self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
+            try:
+                for statement in self._transform_explode(expression):
+                    transformed = self._transform(statement, params)
+                    # a statement split into several, eg: MERGE, keeps the placeholders in whichever
+                    # part reads the source rows. duckdb rejects params for the parts without any.
+                    self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
+            except Exception:
+                self._execute_indexes(index_changes.undo, expression)
+                raise
+            self._execute_indexes(index_changes.after, expression)
 
             if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):  # pyright: ignore[reportPossiblyUnboundVariable]
                 self._put_file(put_stage_data)
@@ -431,7 +448,10 @@ class FakeSnowflakeCursor:
             .transform(lambda e: transforms.show_columns(e, self._conn.database, self._conn.schema), copy=False)
             .transform(lambda e: transforms.show_stages(e, self._conn.database, self._conn.schema), copy=False)
             .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._duck_conn), copy=False)
+            .transform(
+                lambda e: transforms.show_indexes(e, self._conn.database, self._conn.schema, self._duck_conn),
+                copy=False,
+            )
             # TODO collapse into a single show_keys function
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="PRIMARY"), copy=False)
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
@@ -459,6 +479,14 @@ class FakeSnowflakeCursor:
                 copy=False,
             )
         )
+
+    def _execute_indexes(self, statements: list[str], expression: Expr) -> None:
+        # run directly on duckdb, so the result is the statement's not the index's
+        for sql in statements:
+            try:
+                self._duck_conn.execute(sql)
+            except duckdb.ConstraintException as e:
+                raise _constraint_error(cast(str, e.args[0]), expression, self._duck_conn) from e
 
     def _transform_explode(self, expression: Expr) -> list[Expr]:
         # Applies transformations that require splitting the expression into multiple expressions
@@ -648,7 +676,7 @@ class FakeSnowflakeCursor:
             msg = cast(str, e.args[0]).split("\n")[0]
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
         except duckdb.ConstraintException as e:
-            raise _constraint_error(cast(str, e.args[0]), transformed) from e
+            raise _constraint_error(cast(str, e.args[0]), transformed, self._duck_conn) from e
 
         if isinstance(transformed, exp.Transaction):
             self._conn._in_transaction = True

@@ -7,6 +7,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, TokenType, exp
 
+from fakesnow import hybrid
 from fakesnow.expr import decode_ident, sql_decode
 
 
@@ -351,11 +352,14 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
 """
 
 
-def show_indexes(expression: Expr, current_database: str | None, duck_conn: DuckDBPyConnection) -> Expr:
-    """Transform SHOW [TERSE] INDEXES for standard tables to a zero-row query with Snowflake's schema.
+def show_indexes(
+    expression: Expr, current_database: str | None, current_schema: str | None, duck_conn: DuckDBPyConnection
+) -> Expr:
+    """Transform SHOW [TERSE] INDEXES to a query with Snowflake's schema.
 
     Standard tables have no indexes unless created explicitly via CREATE INDEX; constraints do not
-    produce rows here. Target validation matches live Snowflake errors for missing scopes or tables.
+    produce rows here. A hybrid table lists its primary and unique keys, see fakesnow.hybrid.
+    Target validation matches live Snowflake errors for missing scopes or tables.
 
     See https://docs.snowflake.com/en/sql-reference/sql/show-indexes
     """
@@ -396,6 +400,12 @@ def show_indexes(expression: Expr, current_database: str | None, duck_conn: Duck
                 )
 
     table = table_expr if scope_kind == "TABLE" else None
+    if (
+        isinstance(table, exp.Table)
+        and not expression.args.get("terse")
+        and hybrid.indexes(duck_conn, target := hybrid.table_target(table, current_database, current_schema))
+    ):
+        return sqlglot.parse_one(hybrid.show_indexes_sql(target), read="duckdb")
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
